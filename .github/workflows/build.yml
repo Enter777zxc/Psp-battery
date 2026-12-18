@@ -1,1 +1,24 @@
+name: Build PSP PRX
 
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: pspdev/pspdev:latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build with make
+        run: make
+
+      - name: Upload battery_hud.prx artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: battery_hud-prx
+          path: battery_hud.prx
