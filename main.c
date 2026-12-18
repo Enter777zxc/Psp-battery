@@ -1,7 +1,7 @@
 #include <pspkernel.h>
 #include <pspdisplay.h>
 #include <psppower.h>
-#include <pspthreadman.h>
+#include <systemctrl.h>
 #include <string.h>
 
 PSP_MODULE_INFO("BatteryHUD", 0x1000, 1, 1);
@@ -22,38 +22,34 @@ static const unsigned char font_digits[11][8] = {
     {0x00, 0x66, 0x66, 0x0C, 0x18, 0x30, 0x66, 0x66}  /* % */
 };
 
-/* Pack pixel value according to framebuffer format */
 static unsigned int pack_pixel(unsigned char r, unsigned char g, unsigned char b, int format) {
     switch (format) {
-        case 0: /* RGBA8888: A B G R in memory (little-endian) */
+        case 0:
             return ((unsigned int)0xFF << 24) | ((unsigned int)b << 16) |
                    ((unsigned int)g << 8) | r;
-        case 1: /* RGB565 */
+        case 1:
             return ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3);
-        case 2: /* RGBA5551 */
+        case 2:
             return ((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | 1;
-        case 3: /* RGBA4444 */
+        case 3:
             return ((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | 0xF;
         default:
             return 0;
     }
 }
 
-/* Write a pixel to the framebuffer */
 static void put_pixel(void *fb, int stride, int format, int x, int y, unsigned int color) {
-    if (format == 0) { /* 32-bit */
+    if (format == 0) {
         unsigned int *p = (unsigned int *)fb;
         p[y * stride + x] = color;
-    } else { /* 16-bit */
+    } else {
         unsigned short *p = (unsigned short *)fb;
         p[y * stride + x] = (unsigned short)color;
     }
 }
 
-/* Draw a single 8x8 glyph with black outline */
 static void draw_glyph(void *fb, int stride, int format, int x, int y,
                        const unsigned char *glyph, unsigned int fg, unsigned int bg) {
-    /* Draw black background/outline first (1 pixel larger) */
     for (int row = -1; row <= 8; row++) {
         for (int col = -1; col <= 8; col++) {
             int px = x + col;
@@ -63,7 +59,6 @@ static void draw_glyph(void *fb, int stride, int format, int x, int y,
             }
         }
     }
-    /* Draw white glyph */
     for (int row = 0; row < 8; row++) {
         unsigned char bits = glyph[row];
         for (int col = 0; col < 8; col++) {
@@ -78,8 +73,9 @@ static void draw_glyph(void *fb, int stride, int format, int x, int y,
     }
 }
 
-/* Draw battery percentage string in top-right corner */
 static void draw_battery_hud(void *fb, int stride, int format) {
+    if (fb == NULL) return;
+
     int percent = scePowerGetBatteryLifePercent();
     if (percent < 0) percent = 0;
     if (percent > 100) percent = 100;
@@ -104,7 +100,6 @@ static void draw_battery_hud(void *fb, int stride, int format) {
     unsigned int white = pack_pixel(255, 255, 255, format);
     unsigned int black = pack_pixel(0, 0, 0, format);
 
-    /* Top-right corner: x = 480 - (len * 8) - 8 margin, y = 8 */
     int start_x = 480 - (len * 8) - 8;
     int start_y = 8;
 
@@ -114,44 +109,34 @@ static void draw_battery_hud(void *fb, int stride, int format) {
         if (c >= '0' && c <= '9') {
             glyph_idx = c - '0';
         } else {
-            glyph_idx = 10; /* '%' */
+            glyph_idx = 10;
         }
         draw_glyph(fb, stride, format, start_x + i * 8, start_y,
                    font_digits[glyph_idx], white, black);
     }
 }
 
-/* Background thread: periodically draw HUD to current framebuffer */
-static int hud_thread(SceSize args, void *argp) {
-    (void)args;
-    (void)argp;
+/* Original sceDisplaySetFrameBuf pointer */
+static int (*orig_sceDisplaySetFrameBuf)(void *topaddr, int bufferwidth, int pixelformat, int sync) = NULL;
 
-    while (1) {
-        void *fb = NULL;
-        int stride = 0;
-        int format = 0;
-
-        if (sceDisplayGetFrameBuf(&fb, &stride, &format, 0) == 0 && fb != NULL) {
-            draw_battery_hud(fb, stride, format);
-        }
-
-        /* Wait roughly 1 second (60 vblanks at 60Hz) */
-        for (int i = 0; i < 60; i++) {
-            sceDisplayWaitVblankStart();
-        }
+/* Hook function: draw HUD into the buffer before passing to original */
+static int hook_sceDisplaySetFrameBuf(void *topaddr, int bufferwidth, int pixelformat, int sync) {
+    if (topaddr != NULL) {
+        draw_battery_hud(topaddr, bufferwidth, pixelformat);
     }
-
-    return 0;
+    return orig_sceDisplaySetFrameBuf(topaddr, bufferwidth, pixelformat, sync);
 }
 
 int module_start(SceSize args, void *argp) {
     (void)args;
     (void)argp;
 
-    SceUID thid = sceKernelCreateThread("BatteryHUDThread", hud_thread,
-                                         0x18, 0x1000, 0, NULL);
-    if (thid >= 0) {
-        sceKernelStartThread(thid, 0, NULL);
+    orig_sceDisplaySetFrameBuf = (void *)sctrlHENFindFunction(
+        "sceDisplay_Service", "sceDisplay_driver", 0x289D82FE);
+
+    if (orig_sceDisplaySetFrameBuf != NULL) {
+        sctrlHENPatchSyscall((void *)orig_sceDisplaySetFrameBuf,
+                             (void *)hook_sceDisplaySetFrameBuf);
     }
 
     return 0;
